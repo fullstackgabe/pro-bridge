@@ -7,6 +7,8 @@
     <key>ProgramArguments</key>
     <array>
         <string>@BINARY@</string>
+        <string>--right-stick-gain</string>
+        <string>1.25</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

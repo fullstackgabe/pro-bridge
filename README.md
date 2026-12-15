@@ -11,7 +11,16 @@ O SDL3 lê o controle direto por HID (o mesmo caminho do Ryujinx Canary, onde o 
 ## Requisitos
 
 - macOS em Apple Silicon
-- [Homebrew](https://brew.sh) com SDL3: `brew install sdl3`
+- [Homebrew](https://brew.sh) com `cmake` e `libusb`: `brew install cmake libusb`
+- O `make` baixa e compila um SDL3 próprio em `third_party/sdl3` (branch `release-3.4.x` + `patches/sdl-switch2-macos-usb.patch`).
+
+### Controles de Switch 2
+
+O SDL do Homebrew vem sem libusb e por isso sem o driver dos controles de Switch 2 (Pro Controller 2, Joy-Con 2, GameCube NSO). E no macOS o SDL original tenta abrir o controle inteiro pela libusb, o que o sistema bloqueia. O patch faz o macOS abrir a parte HID e usa a libusb só na interface de inicialização (bulk), que não precisa de permissão especial.
+
+No macOS só um processo consegue a interface bulk; os outros (Wine, Ryujinx) leem só o HID e pegam a calibração dos analógicos e do giroscópio que o pro-bridge salva em `~/Library/Caches/sdl-switch2-<pid>.cal`. Sem vibração nesses.
+
+Funciona **só no cabo USB**. Por Bluetooth esses controles usam um protocolo BLE próprio que o SDL ainda não suporta.
 
 ## Compilar e rodar
 
@@ -21,7 +30,15 @@ make
 ./pro-bridge --verbose  # mostra os valores dos analógicos a cada 0,5 s
 ```
 
-Opções: `--host`, `--port`, `--no-motion`, `--no-gyro-calibration`, `--positional`, `--verbose`.
+Opções: `--host`, `--port`, `--no-motion`, `--no-gyro-calibration`, `--right-stick-gain <0,5–2,0>`, `--positional`, `--verbose`.
+
+`--right-stick-gain` multiplica o analógico direito (radial, sem distorcer as diagonais, limitado à borda): com `1.25` a câmera chega à velocidade máxima com 80% do curso. O LaunchAgent usa `1.25`.
+
+### Movimento
+
+O giroscópio vai nos eixos do SDL e a aceleração no referencial dos ports MacNativeGames (o mesmo do Pro Controller lido por HID: x direita, y ponta, z saindo da face; de face para cima, z = -1 g). Os dois foram conferidos entre si. O carimbo de tempo do movimento fica preso ao relógio do Mac (o do controle de Switch 2 adianta ~0,6%), senão os ports ressincronizam cerca de uma vez por segundo e a mira dá trancos.
+
+No TOTK e no BOTW o lado a lado do giroscópio sai invertido com o controle de Switch 2; os ícones da Dock abrem os jogos com `TOTK_GYRO_AXES=-x,y,z` (LSEnvironment) para espelhar.
 
 ### Calibração do giroscópio
 
@@ -55,6 +72,6 @@ Log em `~/Library/Logs/pro-bridge.log`.
 | Home | PS |
 | Captura | Touchpad (clique) |
 | Analógicos | 0–255, centro 128, Y positivo para cima |
-| Giroscópio | aceleração em g, rotação em graus/s, eixos do SDL (x direita, y cima, z na direção do jogador) |
+| Giroscópio | rotação em graus/s nos eixos do SDL (x direita, y cima, z na direção do jogador); aceleração em g no referencial dos ports (ver Movimento) |
 
 Até 4 controles, nos slots 0 a 3 do DSU, por ordem de conexão.

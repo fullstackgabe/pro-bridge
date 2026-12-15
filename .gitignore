@@ -3,3 +3,4 @@
 .rfcs/
 pro-bridge
 .DS_Store
+third_party/

@@ -36,6 +36,7 @@ typedef struct {
     bool hasMotion;
     Uint32 packetNumber;
     Uint64 motionTimestampMicroseconds;
+    Uint64 lastSensorTimestampNanoseconds;
     float accelerometer[3];
     float gyroscope[3];
     char guid[33];
@@ -61,6 +62,7 @@ static bool verbose = false;
 static bool motionEnabled = true;
 static bool positionalFaceButtons = false;
 static bool gyroCalibrationEnabled = true;
+static float rightStickGain = 1.0f;
 
 static void writeUint16(Uint8 *destination, Uint16 value) { memcpy(destination, &value, 2); }
 static void writeUint32(Uint8 *destination, Uint32 value) { memcpy(destination, &value, 4); }
@@ -119,6 +121,8 @@ static void sendPacket(const Uint8 *packet, size_t length, const struct sockaddr
 static Uint8 stickToByte(Sint16 value) { return (Uint8)((value + 32768) >> 8); }
 static Uint8 triggerToByte(Sint16 value) { return (Uint8)(value < 0 ? 0 : value >> 7); }
 
+static void rightStickWithGain(SDL_Gamepad *gamepad, Sint16 *x, Sint16 *y);
+
 static void sendSlotData(int slotIndex) {
     Slot *slot = &slots[slotIndex];
     if (!slot->gamepad) return;
@@ -172,8 +176,10 @@ static void sendSlotData(int slotIndex) {
     // DSU sticks: 0..255, centre 128, Y positive = up (SDL is Y positive = down).
     payload[24] = stickToByte(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX));
     payload[25] = (Uint8)(255 - stickToByte(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY)));
-    payload[26] = stickToByte(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTX));
-    payload[27] = (Uint8)(255 - stickToByte(SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTY)));
+    Sint16 rightX, rightY;
+    rightStickWithGain(gamepad, &rightX, &rightY);
+    payload[26] = stickToByte(rightX);
+    payload[27] = (Uint8)(255 - stickToByte(rightY));
 
     payload[28] = dpadLeft ? 255 : 0;
     payload[29] = dpadDown ? 255 : 0;
@@ -188,11 +194,17 @@ static void sendSlotData(int slotIndex) {
     payload[38] = triggerToByte(triggerRight);
     payload[39] = triggerToByte(triggerLeft);
 
-    // DSU motion uses the same axes as SDL (x right, y up, z toward player): accel in g, gyro in deg/s.
+    // Gyro goes in SDL axes (pitch about x right, yaw about y up, roll about z toward the player), which DSU
+    // clients read as pitch/yaw/roll. Acceleration goes in the frame the MacNativeGames ports use for a Pro
+    // Controller read over HID (GCMotion: x right, y toward the top edge, z out of the face, as gravity: face up
+    // = z -1 g); checked against the gyro (both agree). In SDL axes gravity sat on the wrong axis and the ports'
+    // fusion, which pulls the orientation toward gravity, fought the gyro (TOTK lost its up/down aim, BOTW stuttered).
     if (slot->hasMotion) {
         writeUint64(payload + 52, slot->motionTimestampMicroseconds);
+        writeFloat(payload + 60, -slot->accelerometer[0] / STANDARD_GRAVITY);
+        writeFloat(payload + 64, slot->accelerometer[2] / STANDARD_GRAVITY);
+        writeFloat(payload + 68, -slot->accelerometer[1] / STANDARD_GRAVITY);
         for (int axis = 0; axis < 3; axis++) {
-            writeFloat(payload + 60 + axis * 4, slot->accelerometer[axis] / STANDARD_GRAVITY);
             float degrees = slot->gyroscope[axis] * RADIANS_TO_DEGREES - slot->gyroBiasDegrees[axis];
             if (SDL_fabsf(degrees) < GYRO_DEADZONE_DEGREES) degrees = 0;
             writeFloat(payload + 72 + axis * 4, degrees);
@@ -339,6 +351,41 @@ static void updateGyroCalibration(Slot *slot) {
     slot->stillSampleCount = 0;
 }
 
+// The controller's sensor clock drifts from the Mac's (the Switch 2 Pro runs ~0.6% fast). DSU clients that
+// pace motion by the packet timestamp (the MacNativeGames ports) resync whenever it gets 5 ms ahead of their
+// own clock, which shows up as a hitch about once a second. Keep the sensor's spacing between samples, but
+// never let the timestamp run ahead of the host clock or fall more than 20 ms behind it.
+#define MOTION_MAX_LAG_MICROSECONDS 20000
+static void updateMotionTimestamp(Slot *slot, Uint64 sensorTimestampNanoseconds) {
+    Uint64 host = SDL_GetTicksNS() / 1000;
+    Uint64 next = host;
+    if (slot->motionTimestampMicroseconds && slot->lastSensorTimestampNanoseconds &&
+        sensorTimestampNanoseconds > slot->lastSensorTimestampNanoseconds) {
+        Uint64 step = (sensorTimestampNanoseconds - slot->lastSensorTimestampNanoseconds) / 1000;
+        if (step < 100000) next = slot->motionTimestampMicroseconds + step;
+    }
+    if (next > host) next = host;
+    if (next + MOTION_MAX_LAG_MICROSECONDS < host) next = host - MOTION_MAX_LAG_MICROSECONDS;
+    if (next <= slot->motionTimestampMicroseconds) next = slot->motionTimestampMicroseconds + 1;
+    slot->motionTimestampMicroseconds = next;
+    slot->lastSensorTimestampNanoseconds = sensorTimestampNanoseconds;
+}
+
+// Scales the right stick radially (diagonals keep their direction) and clamps it to the edge, so a gain of
+// 1.25 reaches full speed at 80% of the throw. Games that pace the camera by stick deflection turn faster.
+static void rightStickWithGain(SDL_Gamepad *gamepad, Sint16 *x, Sint16 *y) {
+    float fx = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f;
+    float fy = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f;
+    if (rightStickGain != 1.0f) {
+        fx *= rightStickGain;
+        fy *= rightStickGain;
+        float length = SDL_sqrtf(fx * fx + fy * fy);
+        if (length > 1.0f) { fx /= length; fy /= length; }
+    }
+    *x = (Sint16)SDL_clamp(fx * 32767.0f, -32768.0f, 32767.0f);
+    *y = (Sint16)SDL_clamp(fy * 32767.0f, -32768.0f, 32767.0f);
+}
+
 static int slotForJoystick(SDL_JoystickID joystickId) {
     for (int i = 0; i < MAXIMUM_SLOTS; i++) {
         if (slots[i].gamepad && slots[i].joystickId == joystickId) return i;
@@ -380,29 +427,29 @@ static void removeGamepad(SDL_JoystickID joystickId) {
     memset(&slots[slotIndex], 0, sizeof(slots[slotIndex]));
 }
 
-static bool openServerSocket(const char *host, int port) {
-    serverSocket = socket(AF_INET, SOCK_DGRAM, 0);
+static int openServerSocket(const char *host, int port) {
+    int serverSocket = socket(AF_INET, SOCK_DGRAM, 0);
     if (serverSocket < 0) {
         perror("socket");
-        return false;
+        return -1;
     }
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
     address.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
         fprintf(stderr, "Invalid host: %s\n", host);
-        return false;
+        return -1;
     }
     if (bind(serverSocket, (struct sockaddr *)&address, sizeof(address)) < 0) {
         fprintf(stderr, "Could not listen on %s:%d: %s\n", host, port, strerror(errno));
-        return false;
+        return -1;
     }
     fcntl(serverSocket, F_SETFL, O_NONBLOCK);
-    return true;
+    return serverSocket;
 }
 
 static void printUsage(const char *program) {
-    printf("Usage: %s [--host 127.0.0.1] [--port 26760] [--no-motion] [--no-gyro-calibration] [--positional] [--verbose]\n", program);
+    printf("Usage: %s [--host 127.0.0.1] [--port 26760] [--no-motion] [--no-gyro-calibration] [--right-stick-gain 1.0] [--positional] [--verbose]\n", program);
 }
 
 int main(int argc, char **argv) {
@@ -415,6 +462,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--verbose")) verbose = true;
         else if (!strcmp(argv[i], "--positional")) positionalFaceButtons = true;
         else if (!strcmp(argv[i], "--no-gyro-calibration")) gyroCalibrationEnabled = false;
+        else if (!strcmp(argv[i], "--right-stick-gain") && i + 1 < argc) {
+            float gain = (float)atof(argv[++i]);
+            rightStickGain = SDL_clamp(gain, 0.5f, 2.0f);
+        }
         else {
             printUsage(argv[0]);
             return strcmp(argv[i], "--help") ? 1 : 0;
@@ -430,7 +481,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-    if (!openServerSocket(host, port)) return 1;
+    serverSocket = openServerSocket(host, port);
+    if (serverSocket < 0) return 1;
     serverId = (Uint32)SDL_rand_bits();
     SDL_Log("pro-bridge DSU server on %s:%d — waiting for controllers (Ctrl+C to quit)", host, port);
 
@@ -459,7 +511,7 @@ int main(int argc, char **argv) {
                         memcpy(slot->accelerometer, event.gsensor.data, sizeof(slot->accelerometer));
                     } else if (event.gsensor.sensor == SDL_SENSOR_GYRO) {
                         memcpy(slot->gyroscope, event.gsensor.data, sizeof(slot->gyroscope));
-                        slot->motionTimestampMicroseconds = event.gsensor.sensor_timestamp / 1000;
+                        updateMotionTimestamp(slot, event.gsensor.sensor_timestamp);
                         if (gyroCalibrationEnabled) updateGyroCalibration(slot);
                         sendSlotData(slotIndex);
                     }
