@@ -116,6 +116,9 @@ static void writeSlotDescription(Uint8 *destination, int slotIndex) {
     destination[3] = SDL_GetGamepadConnectionState(slot->gamepad) == SDL_JOYSTICK_CONNECTION_WIRED ? 1 : 2;
     destination[9] = (Uint8)(slotIndex + 1);
     destination[10] = batteryCode(slot->gamepad);
+    // The Bluetooth controller is marked so the patched SDL in other programs (Wine, Ryujinx) takes it from here
+    // (patches/sdl-switch2-macos-usb.patch, SDL_ProBridgeUpdate): only this process can hold its connection.
+    if (bluetoothJoystick && slot->joystickId == SDL_GetJoystickID(bluetoothJoystick)) memcpy(destination + 4, "SW2B", 4);
 }
 
 static void sendPacket(const Uint8 *packet, size_t length, const struct sockaddr_in *address) {
@@ -571,6 +574,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");
+    SDL_SetHint("SDL_PRO_BRIDGE", "0");   // don't read our own DSU slots back
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
