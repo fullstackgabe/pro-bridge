@@ -1,326 +1,458 @@
-src/hidapi/SDL_hidapi.c                      |   5 +
- src/joystick/SDL_joystick.c                  |   8 ++
- src/joystick/hidapi/SDL_hidapi_switch2.c     | 128 +++++++++++++++++-
- src/joystick/virtual/SDL_virtualjoystick.c   | 190 +++++++++++++++++++++++++++
- src/joystick/virtual/SDL_virtualjoystick_c.h |   5 +
- 5 files changed, 334 insertions(+), 2 deletions(-)
-
---- Changes ---
-
-src/hidapi/SDL_hidapi.c
-  @@ -859,10 +859,15 @@ static const struct {
-  +#ifndef SDL_PLATFORM_MACOS
-  +    // On macOS the HID interface belongs to the OS and libusb can't claim it without
-  +    // special entitlements, so these are opened through IOKit and the Switch 2 driver
-  +    // opens its own libusb handle for the vendor bulk interface only.
-       { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER },
-       { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT },
-       { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT },
-       { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_PRO },
-  +#endif
-   };
-   
-   static bool RequiresLibUSB(Uint16 vendor, Uint16 product, bool libusb_xbox)
-  +5 -0
-
-src/joystick/SDL_joystick.c
-  @@ -2254,6 +2254,10 @@ void SDL_QuitJoysticks(void)
-  +#if defined(SDL_JOYSTICK_VIRTUAL) && defined(SDL_PLATFORM_MACOS)
-  +    SDL_ProBridgeQuit();
-  +#endif
-  +
-       joysticks = SDL_GetJoysticks(NULL);
-       if (joysticks) {
-           for (i = 0; joysticks[i]; ++i) {
-  @@ -2763,6 +2767,10 @@ void SDL_UpdateJoysticks(void)
-  +#if defined(SDL_JOYSTICK_VIRTUAL) && defined(SDL_PLATFORM_MACOS)
-  +    SDL_ProBridgeUpdate();
-  +#endif
-  +
-       for (joystick = SDL_joysticks; joystick; joystick = joystick->next) {
-           if (!joystick->attached) {
-               continue;
-  +8 -0
-
-src/joystick/hidapi/SDL_hidapi_switch2.c
-  @@ -94,6 +94,9 @@ typedef struct
-  +    libusb_context *own_usb_context;
-  +    bool owns_device_handle;
-  +    bool bulk_unavailable;
-       bool interface_claimed;
-       Uint8 interface_number;
-       Uint8 out_endpoint;
-  @@ -135,6 +138,63 @@ typedef struct
-  +#ifdef SDL_PLATFORM_MACOS
-  +/* On macOS only one process can own the bulk interface, so the others can't read the stick and gyro
-  +   calibration from flash. The process that reads it keeps a copy here for them. */
-  +typedef struct {
-  +    Uint32 magic;
-  +    Switch2_StickCalibration left_stick;
-  +    Switch2_StickCalibration right_stick;
-  +    float gyro_bias[3];
-  +} Switch2_CalibrationCache;
-  +#define SWITCH2_CALIBRATION_CACHE_MAGIC 0x32435753 /* "SWC2" */
-  +
-  +static bool Switch2CalibrationCachePath(SDL_HIDAPI_Device *device, char *path, size_t size)
-  +{
-  +    const char *home = SDL_getenv("HOME");
-  +    if (!home || !*home) {
-  +        return false;
-  +    }
-  +    SDL_snprintf(path, size, "%s/Library/Caches/sdl-switch2-%04x.cal", home, device->product_id);
-  +    return true;
-  +}
-  +
-  +static void SaveSwitch2CalibrationCache(SDL_HIDAPI_Device *device, const Switch2_StickCalibration *left,
-  +                                        const Switch2_StickCalibration *right, const float *gyro_bias)
-  +{
-  +    char path[1024];
-  +    if (!Switch2CalibrationCachePath(device, path, sizeof(path))) {
-  +        return;
-  +    }
-  +    Switch2_CalibrationCache cache;
-  +    SDL_zero(cache);
-  +    cache.magic = SWITCH2_CALIBRATION_CACHE_MAGIC;
-  +    cache.left_stick = *left;
-  +    cache.right_stick = *right;
-  +    SDL_memcpy(cache.gyro_bias, gyro_bias, sizeof(cache.gyro_bias));
-  +    SDL_IOStream *io = SDL_IOFromFile(path, "wb");
-  +    if (io) {
-  +        SDL_WriteIO(io, &cache, sizeof(cache));
-  +        SDL_CloseIO(io);
-  +    }
-  +}
-  +
-  +static bool LoadSwitch2CalibrationCache(SDL_HIDAPI_Device *device, Switch2_CalibrationCache *cache)
-  +{
-  +    char path[1024];
-  +    if (!Switch2CalibrationCachePath(device, path, sizeof(path))) {
-  +        return false;
-  +    }
-  +    SDL_IOStream *io = SDL_IOFromFile(path, "rb");
-  +    if (!io) {
-  +        return false;
-  +    }
-  +    bool ok = SDL_ReadIO(io, cache, sizeof(*cache)) == sizeof(*cache) && cache->magic == SWITCH2_CALIBRATION_CACHE_MAGIC;
-  +    SDL_CloseIO(io);
-  +    return ok;
-  +}
-  +#endif
-  +
-   static void ParseStickCalibration(Switch2_StickCalibration *stick_data, const Uint8 *data)
-   {
-       stick_data->x.neutral = data[0];
-  @@ -159,6 +219,9 @@ static void ParseStickCalibration(Switch2_StickCalibration *stick_data, const Ui
-  +    if (ctx->bulk_unavailable) {
-  +        return -1;
-  +    }
-       int res = ctx->libusb->bulk_transfer(ctx->device_handle,
-                   ctx->out_endpoint,
-                   (Uint8 *)data,
-  @@ -177,6 +240,9 @@ static int RecvBulkData(SDL_DriverSwitch2_Context *ctx, Uint8 *data, unsigned si
-  +    if (ctx->bulk_unavailable) {
-  +        return -1;
-  +    }
-       while (size > 0) {
-           unsigned current_read = size;
-           if (current_read > 64) {
-  @@ -376,6 +442,28 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
-  +    if (!ctx->device_handle) {
-  +        // The HID side was opened through the OS (macOS): open the device again through
-  +        // libusb, only to reach the vendor bulk interface used for initialization.
-  +        if (ctx->libusb->init(&ctx->own_usb_context) == 0) {
-  +            libusb_device **list = NULL;
-  +            ssize_t count = ctx->libusb->get_device_list(ctx->own_usb_context, &list);
-  +            for (ssize_t i = 0; i < count && !ctx->device_handle; ++i) {
-  +                struct libusb_device_descriptor desc;
-  +                if (ctx->libusb->get_device_descriptor(list[i], &desc) == 0 &&
-  +                    desc.idVendor == device->vendor_id && desc.idProduct == device->product_id) {
-  +                    if (ctx->libusb->open(list[i], &ctx->device_handle) == 0) {
-  +                        ctx->owns_device_handle = true;
-  +                    } else {
-  +                        ctx->device_handle = NULL;
-  +                    }
-  +                }
-  +            }
-  +            if (list) {
-  +                ctx->libusb->free_device_list(list, 1);
-  +            }
-  +        }
-  +    }
-       if (!ctx->device_handle) {
-           return SDL_SetError("Couldn't get libusb device handle");
-       }
-  @@ -387,9 +475,17 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
-  +#ifdef SDL_PLATFORM_MACOS
-  +        // Another process (e.g. pro-bridge) already holds the bulk interface and has initialized
-  +        // the controller: its HID reports still reach us, so read them without the bulk channel.
-  +        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Switch 2 bulk interface busy (%d); using HID input only", res);
-  +        ctx->bulk_unavailable = true;
-  +#else
-           return SDL_SetError("Couldn't claim interface %d: %d\n", ctx->interface_number, res);
-  +#endif
-  +    } else {
-  +        ctx->interface_claimed = true;
-       }
-  -    ctx->interface_claimed = true;
-   
-       const Uint8 *init_sequence[] = {
-           (Uint8[]) { // Unknown purpose
-  @@ -497,7 +593,26 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
-  -    for (int i = 0; init_sequence[i]; i++) {
-  +#ifdef SDL_PLATFORM_MACOS
-  +    if (ctx->bulk_unavailable) {
-  +        Switch2_CalibrationCache cache;
-  +        if (LoadSwitch2CalibrationCache(device, &cache)) {
-  +            ctx->left_stick = cache.left_stick;
-  +            ctx->right_stick = cache.right_stick;
-  +            ctx->gyro_bias_x = cache.gyro_bias[0];
-  +            ctx->gyro_bias_y = cache.gyro_bias[1];
-  +            ctx->gyro_bias_z = cache.gyro_bias[2];
-  +            SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "Switch 2 calibration loaded from cache");
-  +        } else {
-  +            SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Switch 2 calibration unavailable (bulk busy, no cache)");
-  +        }
-  +    } else {
-  +        const float gyro_bias[3] = { ctx->gyro_bias_x, ctx->gyro_bias_y, ctx->gyro_bias_z };
-  +        SaveSwitch2CalibrationCache(device, &ctx->left_stick, &ctx->right_stick, gyro_bias);
-  +    }
-  +#endif
-  +
-  +    for (int i = 0; init_sequence[i] && !ctx->bulk_unavailable; i++) {
-           res = SendBulkData(ctx, init_sequence[i], init_sequence[i][5] + 8);
-           if (res < 0) {
-               return SDL_SetError("Couldn't send initialization data: %d\n", res);
-  @@ -1311,6 +1426,15 @@ static void HIDAPI_DriverSwitch2_FreeDevice(SDL_HIDAPI_Device *device)
-  +        if (ctx->owns_device_handle) {
-  +            ctx->libusb->close(ctx->device_handle);
-  +            ctx->device_handle = NULL;
-  +            ctx->owns_device_handle = false;
-  +        }
-  +        if (ctx->own_usb_context) {
-  +            ctx->libusb->exit(ctx->own_usb_context);
-  +            ctx->own_usb_context = NULL;
-  +        }
-           if (ctx->libusb) {
-               SDL_QuitLibUSB();
-               ctx->libusb = NULL;
-  +126 -2
-
-src/joystick/virtual/SDL_virtualjoystick.c
-  @@ -987,4 +987,194 @@ SDL_JoystickDriver SDL_VIRTUAL_JoystickDriver = {
-  +#ifdef SDL_PLATFORM_MACOS
-  +/* pro-bridge (github.com/fullstackgabe/pro-bridge) reads a Nintendo Switch 2 Pro Controller over Bluetooth LE,
-  +   which SDL can't see, and serves it over DSU (CemuHook) on 127.0.0.1:26760. Only one process can hold that
-  +   Bluetooth connection, so other SDL programs (Wine, Ryujinx) get the controller from pro-bridge: each slot it
-  +   marks as such (MAC "SW2B..") becomes a virtual gamepad here. Wired controllers aren't marked (SDL reads them
-  +   directly). SDL_PRO_BRIDGE=0 turns this off; pro-bridge itself sets it. */
-  +#include <arpa/inet.h>
-  +#include <dlfcn.h>
-  +#include <fcntl.h>
-  +#include <netinet/in.h>
-  +#include <sys/socket.h>
-  +#include <unistd.h>
-  +
-  +#define PRO_BRIDGE_PORT 26760
-  +#define PRO_BRIDGE_SLOTS 4
-  +#define PRO_BRIDGE_TIMEOUT_NS SDL_NS_PER_SECOND
-  +#define PRO_BRIDGE_REQUEST_NS (SDL_NS_PER_SECOND / 2)
-  +
-  +typedef struct
-  +{
-  +    SDL_JoystickID instance_id;
-  +    Uint64 last_packet_ns;
-  +    Uint64 last_motion_us;
-  +} ProBridgeSlot;
-  +
-  +static int pro_bridge_socket = -1;
-  +static bool pro_bridge_disabled;
-  +static Uint64 pro_bridge_last_request_ns;
-  +static ProBridgeSlot pro_bridge_slots[PRO_BRIDGE_SLOTS];
-  +static bool pro_bridge_swap_ab;
-  +
-  +static void ProBridgeSendRequest(void)
-  +{
-  +    Uint8 packet[28] = { 'D', 'S', 'U', 'C', 0xE9, 0x03, 12, 0 };
-  +    struct sockaddr_in address;
-  +    SDL_zero(address);
-  +    address.sin_family = AF_INET;
-  +    address.sin_port = htons(PRO_BRIDGE_PORT);
-  +    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  +    packet[12] = 0x42; // client id
-  +    packet[16] = 0x02; packet[18] = 0x10; // message 0x100002: data for every slot (flags 0)
-  +    Uint32 crc = SDL_crc32(0, packet, sizeof(packet));
-  +    SDL_memcpy(packet + 8, &crc, 4);
-  +    sendto(pro_bridge_socket, packet, sizeof(packet), 0, (struct sockaddr *)&address, sizeof(address));
-  +}
-  +
-  +static float ProBridgeFloat(const Uint8 *p)
-  +{
-  +    float value;
-  +    SDL_memcpy(&value, p, 4);
-  +    return value;
-  +}
-  +
-  +static Sint16 ProBridgeStick(Uint8 value, bool invert)
-  +{
-  +    int v = invert ? 255 - value : value;
-  +    return (Sint16)SDL_clamp((v - 128) * 257, SDL_MIN_SINT16, SDL_MAX_SINT16);
-  +}
-  +
-  +static void ProBridgeHandleData(const Uint8 *payload, int length)
-  +{
-  +    Uint8 index = payload[4];
-  +    if (index >= PRO_BRIDGE_SLOTS) {
-  +        return;
-  +    }
-  +    ProBridgeSlot *slot = &pro_bridge_slots[index];
-  +    bool marked = payload[5] == 2 && payload[15] && SDL_memcmp(payload + 8, "SW2B", 4) == 0;
-  +    if (!marked) {
-  +        return;
-  +    }
-  +    slot->last_packet_ns = SDL_GetTicksNS();
-  +    if (!slot->instance_id) {
-  +        SDL_VirtualJoystickSensorDesc sensors[2] = { { SDL_SENSOR_GYRO, 44.0f }, { SDL_SENSOR_ACCEL, 44.0f } };
-  +        SDL_VirtualJoystickDesc desc;
-  +        SDL_INIT_INTERFACE(&desc);
-  +        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
-  +        // No vendor/product: as a plain gamepad its face buttons go by position (A = south), which is how Wine
-  +        // reads the wired controller (checked in Resident Evil 2); as a Nintendo one sdl2-compat swaps them by label.
-  +        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
-  +        desc.nbuttons = SDL_GAMEPAD_BUTTON_MISC1 + 1;
-  +        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
-  +        desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_MISC1 + 1)) - 1;
-  +        desc.nsensors = 2;
-  +        desc.sensors = sensors;
-  +        desc.name = "Nintendo Switch 2 Pro Controller (Bluetooth)";
-  +        slot->instance_id = SDL_JoystickAttachVirtualInner(&desc);
-  +        slot->last_motion_us = 0;
-  +    }
-  +    SDL_Joystick *joystick = slot->instance_id ? SDL_GetJoystickFromID(slot->instance_id) : NULL;
-  +    if (!joystick || length < 84) {
-  +        return;
-  +    }
-  +    // DSU faces are by Xbox label, which on SDL's positional layout is A = south, B = east, X = west, Y = north.
-  +    Uint8 b1 = payload[20], b2 = payload[21];
-  +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_LEFT, (b1 & 0x80) != 0);
-  +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_DOWN, (b1 & 0x40) != 0);
-  +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, (b1 & 0x20) != 0);
-  +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_UP, (b1 & 0x10) != 0);
-  +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_START, (b1 & 0x08) != 0);
-  +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_RIGHT_STICK, (b1 & 0x04) != 0);
-  ... (90 lines truncated)
-  +190 -0
-
-src/joystick/virtual/SDL_virtualjoystick_c.h
-  @@ -79,6 +79,11 @@ extern bool SDL_SetJoystickVirtualHatInner(SDL_Joystick *joystick, int hat, Uint
-  +#ifdef SDL_PLATFORM_MACOS
-  +extern void SDL_ProBridgeUpdate(void);
-  +extern void SDL_ProBridgeQuit(void);
-  +#endif
-  +
-   #endif // SDL_JOYSTICK_VIRTUAL
-   
-   #endif // SDL_VIRTUALJOYSTICK_C_H
-  +5 -0
-[full diff: rtk git diff --no-compact]
+diff --git a/src/hidapi/SDL_hidapi.c b/src/hidapi/SDL_hidapi.c
+index 5df9ae5..0a466b8 100644
+--- a/src/hidapi/SDL_hidapi.c
++++ b/src/hidapi/SDL_hidapi.c
+@@ -859,10 +859,15 @@ static const struct {
+     Uint16 product;
+ } SDL_libusb_required[] = {
+     { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_GAMECUBE_ADAPTER },
++#ifndef SDL_PLATFORM_MACOS
++    // On macOS the HID interface belongs to the OS and libusb can't claim it without
++    // special entitlements, so these are opened through IOKit and the Switch 2 driver
++    // opens its own libusb handle for the vendor bulk interface only.
+     { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_GAMECUBE_CONTROLLER },
+     { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_LEFT },
+     { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_JOYCON_RIGHT },
+     { USB_VENDOR_NINTENDO, USB_PRODUCT_NINTENDO_SWITCH2_PRO },
++#endif
+ };
+ 
+ static bool RequiresLibUSB(Uint16 vendor, Uint16 product, bool libusb_xbox)
+diff --git a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+index b771613..c535ab5 100644
+--- a/src/joystick/SDL_joystick.c
++++ b/src/joystick/SDL_joystick.c
+@@ -2254,6 +2254,10 @@ void SDL_QuitJoysticks(void)
+ 
+     SDL_joysticks_quitting = true;
+ 
++#if defined(SDL_JOYSTICK_VIRTUAL) && defined(SDL_PLATFORM_MACOS)
++    SDL_ProBridgeQuit();
++#endif
++
+     joysticks = SDL_GetJoysticks(NULL);
+     if (joysticks) {
+         for (i = 0; joysticks[i]; ++i) {
+@@ -2763,6 +2767,10 @@ void SDL_UpdateJoysticks(void)
+     HIDAPI_UpdateDevices();
+ #endif // SDL_JOYSTICK_HIDAPI
+ 
++#if defined(SDL_JOYSTICK_VIRTUAL) && defined(SDL_PLATFORM_MACOS)
++    SDL_ProBridgeUpdate();
++#endif
++
+     for (joystick = SDL_joysticks; joystick; joystick = joystick->next) {
+         if (!joystick->attached) {
+             continue;
+diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
+index 987f82c..48497d7 100644
+--- a/src/joystick/hidapi/SDL_hidapi_switch2.c
++++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
+@@ -94,6 +94,9 @@ typedef struct
+ 
+     SDL_LibUSBContext *libusb;
+     libusb_device_handle *device_handle;
++    libusb_context *own_usb_context;
++    bool owns_device_handle;
++    bool bulk_unavailable;
+     bool interface_claimed;
+     Uint8 interface_number;
+     Uint8 out_endpoint;
+@@ -135,6 +138,63 @@ typedef struct
+     Uint8 last_state[USB_PACKET_LENGTH];
+ } SDL_DriverSwitch2_Context;
+ 
++#ifdef SDL_PLATFORM_MACOS
++/* On macOS only one process can own the bulk interface, so the others can't read the stick and gyro
++   calibration from flash. The process that reads it keeps a copy here for them. */
++typedef struct {
++    Uint32 magic;
++    Switch2_StickCalibration left_stick;
++    Switch2_StickCalibration right_stick;
++    float gyro_bias[3];
++} Switch2_CalibrationCache;
++#define SWITCH2_CALIBRATION_CACHE_MAGIC 0x32435753 /* "SWC2" */
++
++static bool Switch2CalibrationCachePath(SDL_HIDAPI_Device *device, char *path, size_t size)
++{
++    const char *home = SDL_getenv("HOME");
++    if (!home || !*home) {
++        return false;
++    }
++    SDL_snprintf(path, size, "%s/Library/Caches/sdl-switch2-%04x.cal", home, device->product_id);
++    return true;
++}
++
++static void SaveSwitch2CalibrationCache(SDL_HIDAPI_Device *device, const Switch2_StickCalibration *left,
++                                        const Switch2_StickCalibration *right, const float *gyro_bias)
++{
++    char path[1024];
++    if (!Switch2CalibrationCachePath(device, path, sizeof(path))) {
++        return;
++    }
++    Switch2_CalibrationCache cache;
++    SDL_zero(cache);
++    cache.magic = SWITCH2_CALIBRATION_CACHE_MAGIC;
++    cache.left_stick = *left;
++    cache.right_stick = *right;
++    SDL_memcpy(cache.gyro_bias, gyro_bias, sizeof(cache.gyro_bias));
++    SDL_IOStream *io = SDL_IOFromFile(path, "wb");
++    if (io) {
++        SDL_WriteIO(io, &cache, sizeof(cache));
++        SDL_CloseIO(io);
++    }
++}
++
++static bool LoadSwitch2CalibrationCache(SDL_HIDAPI_Device *device, Switch2_CalibrationCache *cache)
++{
++    char path[1024];
++    if (!Switch2CalibrationCachePath(device, path, sizeof(path))) {
++        return false;
++    }
++    SDL_IOStream *io = SDL_IOFromFile(path, "rb");
++    if (!io) {
++        return false;
++    }
++    bool ok = SDL_ReadIO(io, cache, sizeof(*cache)) == sizeof(*cache) && cache->magic == SWITCH2_CALIBRATION_CACHE_MAGIC;
++    SDL_CloseIO(io);
++    return ok;
++}
++#endif
++
+ static void ParseStickCalibration(Switch2_StickCalibration *stick_data, const Uint8 *data)
+ {
+     stick_data->x.neutral = data[0];
+@@ -159,6 +219,9 @@ static void ParseStickCalibration(Switch2_StickCalibration *stick_data, const Ui
+ static int SendBulkData(SDL_DriverSwitch2_Context *ctx, const Uint8 *data, unsigned size)
+ {
+     int transferred;
++    if (ctx->bulk_unavailable) {
++        return -1;
++    }
+     int res = ctx->libusb->bulk_transfer(ctx->device_handle,
+                 ctx->out_endpoint,
+                 (Uint8 *)data,
+@@ -177,6 +240,9 @@ static int RecvBulkData(SDL_DriverSwitch2_Context *ctx, Uint8 *data, unsigned si
+     int total_transferred = 0;
+     int res;
+ 
++    if (ctx->bulk_unavailable) {
++        return -1;
++    }
+     while (size > 0) {
+         unsigned current_read = size;
+         if (current_read > 64) {
+@@ -376,6 +442,28 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
+     }
+ 
+     ctx->device_handle = (libusb_device_handle *)SDL_GetPointerProperty(SDL_hid_get_properties(device->dev), SDL_PROP_HIDAPI_LIBUSB_DEVICE_HANDLE_POINTER, NULL);
++    if (!ctx->device_handle) {
++        // The HID side was opened through the OS (macOS): open the device again through
++        // libusb, only to reach the vendor bulk interface used for initialization.
++        if (ctx->libusb->init(&ctx->own_usb_context) == 0) {
++            libusb_device **list = NULL;
++            ssize_t count = ctx->libusb->get_device_list(ctx->own_usb_context, &list);
++            for (ssize_t i = 0; i < count && !ctx->device_handle; ++i) {
++                struct libusb_device_descriptor desc;
++                if (ctx->libusb->get_device_descriptor(list[i], &desc) == 0 &&
++                    desc.idVendor == device->vendor_id && desc.idProduct == device->product_id) {
++                    if (ctx->libusb->open(list[i], &ctx->device_handle) == 0) {
++                        ctx->owns_device_handle = true;
++                    } else {
++                        ctx->device_handle = NULL;
++                    }
++                }
++            }
++            if (list) {
++                ctx->libusb->free_device_list(list, 1);
++            }
++        }
++    }
+     if (!ctx->device_handle) {
+         return SDL_SetError("Couldn't get libusb device handle");
+     }
+@@ -387,9 +475,17 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
+     ctx->libusb->set_auto_detach_kernel_driver(ctx->device_handle, true);
+     int res = ctx->libusb->claim_interface(ctx->device_handle, ctx->interface_number);
+     if (res < 0) {
++#ifdef SDL_PLATFORM_MACOS
++        // Another process (e.g. pro-bridge) already holds the bulk interface and has initialized
++        // the controller: its HID reports still reach us, so read them without the bulk channel.
++        SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Switch 2 bulk interface busy (%d); using HID input only", res);
++        ctx->bulk_unavailable = true;
++#else
+         return SDL_SetError("Couldn't claim interface %d: %d\n", ctx->interface_number, res);
++#endif
++    } else {
++        ctx->interface_claimed = true;
+     }
+-    ctx->interface_claimed = true;
+ 
+     const Uint8 *init_sequence[] = {
+         (Uint8[]) { // Unknown purpose
+@@ -497,7 +593,26 @@ static bool HIDAPI_DriverSwitch2_InitUSB(SDL_HIDAPI_Device *device)
+         ParseStickCalibration(&ctx->right_stick, &calibration_data[2]);
+     }
+ 
+-    for (int i = 0; init_sequence[i]; i++) {
++#ifdef SDL_PLATFORM_MACOS
++    if (ctx->bulk_unavailable) {
++        Switch2_CalibrationCache cache;
++        if (LoadSwitch2CalibrationCache(device, &cache)) {
++            ctx->left_stick = cache.left_stick;
++            ctx->right_stick = cache.right_stick;
++            ctx->gyro_bias_x = cache.gyro_bias[0];
++            ctx->gyro_bias_y = cache.gyro_bias[1];
++            ctx->gyro_bias_z = cache.gyro_bias[2];
++            SDL_LogDebug(SDL_LOG_CATEGORY_INPUT, "Switch 2 calibration loaded from cache");
++        } else {
++            SDL_LogWarn(SDL_LOG_CATEGORY_INPUT, "Switch 2 calibration unavailable (bulk busy, no cache)");
++        }
++    } else {
++        const float gyro_bias[3] = { ctx->gyro_bias_x, ctx->gyro_bias_y, ctx->gyro_bias_z };
++        SaveSwitch2CalibrationCache(device, &ctx->left_stick, &ctx->right_stick, gyro_bias);
++    }
++#endif
++
++    for (int i = 0; init_sequence[i] && !ctx->bulk_unavailable; i++) {
+         res = SendBulkData(ctx, init_sequence[i], init_sequence[i][5] + 8);
+         if (res < 0) {
+             return SDL_SetError("Couldn't send initialization data: %d\n", res);
+@@ -1311,6 +1426,15 @@ static void HIDAPI_DriverSwitch2_FreeDevice(SDL_HIDAPI_Device *device)
+             ctx->libusb->release_interface(ctx->device_handle, ctx->interface_number);
+             ctx->interface_claimed = false;
+         }
++        if (ctx->owns_device_handle) {
++            ctx->libusb->close(ctx->device_handle);
++            ctx->device_handle = NULL;
++            ctx->owns_device_handle = false;
++        }
++        if (ctx->own_usb_context) {
++            ctx->libusb->exit(ctx->own_usb_context);
++            ctx->own_usb_context = NULL;
++        }
+         if (ctx->libusb) {
+             SDL_QuitLibUSB();
+             ctx->libusb = NULL;
+diff --git a/src/joystick/virtual/SDL_virtualjoystick.c b/src/joystick/virtual/SDL_virtualjoystick.c
+index 2655dbd..6a0fbe5 100644
+--- a/src/joystick/virtual/SDL_virtualjoystick.c
++++ b/src/joystick/virtual/SDL_virtualjoystick.c
+@@ -987,4 +987,201 @@ SDL_JoystickDriver SDL_VIRTUAL_JoystickDriver = {
+     VIRTUAL_JoystickGetGamepadMapping
+ };
+ 
++#ifdef SDL_PLATFORM_MACOS
++/* pro-bridge (github.com/fullstackgabe/pro-bridge) reads a Nintendo Switch 2 Pro Controller over Bluetooth LE,
++   which SDL can't see, and serves it over DSU (CemuHook) on 127.0.0.1:26760. Only one process can hold that
++   Bluetooth connection, so other SDL programs (Wine, Ryujinx) get the controller from pro-bridge: each slot it
++   marks as such (MAC "SW2B..") becomes a virtual gamepad here. Wired controllers aren't marked (SDL reads them
++   directly). SDL_PRO_BRIDGE=0 turns this off; pro-bridge itself sets it. */
++#include <arpa/inet.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include "../usb_ids.h"
++
++#define PRO_BRIDGE_PORT 26760
++#define PRO_BRIDGE_SLOTS 4
++#define PRO_BRIDGE_TIMEOUT_NS SDL_NS_PER_SECOND
++#define PRO_BRIDGE_REQUEST_NS (SDL_NS_PER_SECOND / 2)
++
++typedef struct
++{
++    SDL_JoystickID instance_id;
++    Uint64 last_packet_ns;
++    Uint64 last_motion_us;
++} ProBridgeSlot;
++
++static int pro_bridge_socket = -1;
++static bool pro_bridge_disabled;
++static Uint64 pro_bridge_last_request_ns;
++static ProBridgeSlot pro_bridge_slots[PRO_BRIDGE_SLOTS];
++static bool pro_bridge_swap_ab;
++
++static void ProBridgeSendRequest(void)
++{
++    Uint8 packet[28] = { 'D', 'S', 'U', 'C', 0xE9, 0x03, 12, 0 };
++    struct sockaddr_in address;
++    SDL_zero(address);
++    address.sin_family = AF_INET;
++    address.sin_port = htons(PRO_BRIDGE_PORT);
++    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    packet[12] = 0x42; // client id
++    packet[16] = 0x02; packet[18] = 0x10; // message 0x100002: data for every slot (flags 0)
++    Uint32 crc = SDL_crc32(0, packet, sizeof(packet));
++    SDL_memcpy(packet + 8, &crc, 4);
++    sendto(pro_bridge_socket, packet, sizeof(packet), 0, (struct sockaddr *)&address, sizeof(address));
++}
++
++static float ProBridgeFloat(const Uint8 *p)
++{
++    float value;
++    SDL_memcpy(&value, p, 4);
++    return value;
++}
++
++static Sint16 ProBridgeStick(Uint8 value, bool invert)
++{
++    int v = invert ? 255 - value : value;
++    return (Sint16)SDL_clamp((v - 128) * 257, SDL_MIN_SINT16, SDL_MAX_SINT16);
++}
++
++static void ProBridgeHandleData(const Uint8 *payload, int length)
++{
++    Uint8 index = payload[4];
++    if (index >= PRO_BRIDGE_SLOTS) {
++        return;
++    }
++    ProBridgeSlot *slot = &pro_bridge_slots[index];
++    bool marked = payload[5] == 2 && payload[15] && SDL_memcmp(payload + 8, "SW2B", 4) == 0;
++    if (!marked) {
++        return;
++    }
++    slot->last_packet_ns = SDL_GetTicksNS();
++    if (!slot->instance_id) {
++        SDL_VirtualJoystickSensorDesc sensors[2] = { { SDL_SENSOR_GYRO, 44.0f }, { SDL_SENSOR_ACCEL, 44.0f } };
++        SDL_VirtualJoystickDesc desc;
++        SDL_INIT_INTERFACE(&desc);
++        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
++        // Identified as the wired controller is, so programs that go by the gamepad type (Ryujinx) read its face
++        // buttons by label just the same. Not under sdl2-compat (Wine), which would then swap X and Y as well:
++        // there it is a plain gamepad and only A and B are swapped (below).
++        if (!pro_bridge_swap_ab) {
++            desc.vendor_id = USB_VENDOR_NINTENDO;
++            desc.product_id = USB_PRODUCT_NINTENDO_SWITCH2_PRO;
++        }
++        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
++        desc.nbuttons = SDL_GAMEPAD_BUTTON_MISC1 + 1;
++        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
++        desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_MISC1 + 1)) - 1;
++        desc.nsensors = 2;
++        desc.sensors = sensors;
++        desc.name = "Nintendo Switch 2 Pro Controller (Bluetooth)";
++        slot->instance_id = SDL_JoystickAttachVirtualInner(&desc);
++        slot->last_motion_us = 0;
++    }
++    SDL_Joystick *joystick = slot->instance_id ? SDL_GetJoystickFromID(slot->instance_id) : NULL;
++    if (!joystick || length < 84) {
++        return;
++    }
++    // DSU faces are by Xbox label, which on SDL's positional layout is A = south, B = east, X = west, Y = north.
++    Uint8 b1 = payload[20], b2 = payload[21];
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_LEFT, (b1 & 0x80) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_DOWN, (b1 & 0x40) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, (b1 & 0x20) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_DPAD_UP, (b1 & 0x10) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_START, (b1 & 0x08) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_RIGHT_STICK, (b1 & 0x04) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_LEFT_STICK, (b1 & 0x02) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_BACK, (b1 & 0x01) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_NORTH, (b2 & 0x80) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, pro_bridge_swap_ab ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST, (b2 & 0x40) != 0);
++    // Under sdl2-compat (Wine) A and B go by label, as Wine reads the wired controller (checked in Resident
++    // Evil 2: A interacts, X opens the inventory); X and Y keep their position.
++    SDL_SetJoystickVirtualButtonInner(joystick, pro_bridge_swap_ab ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH, (b2 & 0x20) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_WEST, (b2 & 0x10) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, (b2 & 0x08) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (b2 & 0x04) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_GUIDE, payload[22] != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_MISC1, payload[23] != 0);
++    SDL_SetJoystickVirtualAxisInner(joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, (b2 & 0x02) ? SDL_MAX_SINT16 : SDL_MIN_SINT16);
++    SDL_SetJoystickVirtualAxisInner(joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (b2 & 0x01) ? SDL_MAX_SINT16 : SDL_MIN_SINT16);
++    SDL_SetJoystickVirtualAxisInner(joystick, SDL_GAMEPAD_AXIS_LEFTX, ProBridgeStick(payload[24], false));
++    SDL_SetJoystickVirtualAxisInner(joystick, SDL_GAMEPAD_AXIS_LEFTY, ProBridgeStick(payload[25], true));
++    SDL_SetJoystickVirtualAxisInner(joystick, SDL_GAMEPAD_AXIS_RIGHTX, ProBridgeStick(payload[26], false));
++    SDL_SetJoystickVirtualAxisInner(joystick, SDL_GAMEPAD_AXIS_RIGHTY, ProBridgeStick(payload[27], true));
++
++    Uint64 motion_us;
++    SDL_memcpy(&motion_us, payload + 52, 8);
++    if (payload[6] == 2 && motion_us && motion_us != slot->last_motion_us) {
++        // pro-bridge sends gyro in SDL axes (deg/s) and acceleration as (-x, z, -y) of SDL's, in g.
++        const float g = SDL_STANDARD_GRAVITY, rad = SDL_PI_F / 180.0f;
++        float accel[3] = { -ProBridgeFloat(payload + 60) * g, -ProBridgeFloat(payload + 68) * g, ProBridgeFloat(payload + 64) * g };
++        float gyro[3] = { ProBridgeFloat(payload + 72) * rad, ProBridgeFloat(payload + 76) * rad, ProBridgeFloat(payload + 80) * rad };
++        SDL_SendJoystickVirtualSensorDataInner(joystick, SDL_SENSOR_ACCEL, motion_us * 1000, accel, 3);
++        SDL_SendJoystickVirtualSensorDataInner(joystick, SDL_SENSOR_GYRO, motion_us * 1000, gyro, 3);
++        slot->last_motion_us = motion_us;
++    }
++}
++
++void SDL_ProBridgeUpdate(void)
++{
++    SDL_AssertJoysticksLocked();
++
++    if (pro_bridge_disabled) {
++        return;
++    }
++    if (pro_bridge_socket < 0) {
++        if (!SDL_GetHintBoolean("SDL_PRO_BRIDGE", true)) {
++            pro_bridge_disabled = true;
++            return;
++        }
++        pro_bridge_socket = socket(AF_INET, SOCK_DGRAM, 0);
++        if (pro_bridge_socket < 0) {
++            pro_bridge_disabled = true;
++            return;
++        }
++        fcntl(pro_bridge_socket, F_SETFL, fcntl(pro_bridge_socket, F_GETFL, 0) | O_NONBLOCK);
++        fcntl(pro_bridge_socket, F_SETFD, FD_CLOEXEC);
++        pro_bridge_swap_ab = dlsym(RTLD_DEFAULT, "SDL_GameControllerOpen") != NULL;  // sdl2-compat is loaded
++    }
++
++    Uint64 now = SDL_GetTicksNS();
++    if (!pro_bridge_last_request_ns || now - pro_bridge_last_request_ns >= PRO_BRIDGE_REQUEST_NS) {
++        ProBridgeSendRequest();
++        pro_bridge_last_request_ns = now;
++    }
++
++    Uint8 packet[256];
++    ssize_t received;
++    while ((received = recv(pro_bridge_socket, packet, sizeof(packet), 0)) > 0) {
++        if (received >= 16 + 84 && SDL_memcmp(packet, "DSUS", 4) == 0 && packet[16] == 0x02 && packet[18] == 0x10) {
++            ProBridgeHandleData(packet + 16, (int)received - 16);
++        }
++    }
++
++    now = SDL_GetTicksNS();  // after the packets: each one stamps its slot with the current time
++    for (int i = 0; i < PRO_BRIDGE_SLOTS; i++) {
++        ProBridgeSlot *slot = &pro_bridge_slots[i];
++        if (slot->instance_id && now - slot->last_packet_ns > PRO_BRIDGE_TIMEOUT_NS) {
++            SDL_JoystickDetachVirtualInner(slot->instance_id);
++            SDL_zerop(slot);
++        }
++    }
++}
++
++void SDL_ProBridgeQuit(void)
++{
++    if (pro_bridge_socket >= 0) {
++        close(pro_bridge_socket);
++        pro_bridge_socket = -1;
++    }
++    pro_bridge_disabled = false;
++    pro_bridge_last_request_ns = 0;
++    SDL_zeroa(pro_bridge_slots);
++}
++#endif // SDL_PLATFORM_MACOS
++
+ #endif // SDL_JOYSTICK_VIRTUAL
+diff --git a/src/joystick/virtual/SDL_virtualjoystick_c.h b/src/joystick/virtual/SDL_virtualjoystick_c.h
+index f5ea107..d893ddb 100644
+--- a/src/joystick/virtual/SDL_virtualjoystick_c.h
++++ b/src/joystick/virtual/SDL_virtualjoystick_c.h
+@@ -79,6 +79,11 @@ extern bool SDL_SetJoystickVirtualHatInner(SDL_Joystick *joystick, int hat, Uint
+ extern bool SDL_SetJoystickVirtualTouchpadInner(SDL_Joystick *joystick, int touchpad, int finger, bool down, float x, float y, float pressure);
+ extern bool SDL_SendJoystickVirtualSensorDataInner(SDL_Joystick *joystick, SDL_SensorType type, Uint64 sensor_timestamp, const float *data, int num_values);
+ 
++#ifdef SDL_PLATFORM_MACOS
++extern void SDL_ProBridgeUpdate(void);
++extern void SDL_ProBridgeQuit(void);
++#endif
++
+ #endif // SDL_JOYSTICK_VIRTUAL
+ 
+ #endif // SDL_VIRTUALJOYSTICK_C_H
