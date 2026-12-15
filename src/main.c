@@ -13,6 +13,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "ble.h"
+
 #define DSU_PROTOCOL_VERSION 1001
 #define DSU_MESSAGE_VERSION 0x100000
 #define DSU_MESSAGE_PORTS 0x100001
@@ -63,6 +65,8 @@ static bool motionEnabled = true;
 static bool positionalFaceButtons = false;
 static bool gyroCalibrationEnabled = true;
 static float rightStickGain = 1.0f;
+static bool bluetoothEnabled = true;
+static SDL_Joystick *bluetoothJoystick;   // SDL virtual gamepad fed from ble.m
 
 static void writeUint16(Uint8 *destination, Uint16 value) { memcpy(destination, &value, 2); }
 static void writeUint32(Uint8 *destination, Uint32 value) { memcpy(destination, &value, 4); }
@@ -427,6 +431,95 @@ static void removeGamepad(SDL_JoystickID joystickId) {
     memset(&slots[slotIndex], 0, sizeof(slots[slotIndex]));
 }
 
+// Switch 2 Pro Controller over Bluetooth (ble.m). Its reports drive an SDL virtual gamepad, so it takes the
+// same path as a wired controller (slots, gyro calibration, DSU). Conversions as in SDL's Switch 2 driver
+// (SDL_hidapi_switch2.c, which reads the same report fields over USB): positional face buttons, calibrated
+// 12-bit sticks, accelerometer (x, z, -y) and gyro (x, z, -y) of the controller.
+#define BT_GYRO_FULL_SCALE_RADIANS 34.8f
+#define BT_ACCEL_SCALE (STANDARD_GRAVITY * 8.0f / 32767.0f)
+
+static Sint16 bluetoothAxis(const BleAxisCalibration *c, bool valid, Uint16 raw, bool invert) {
+    float value;
+    if (valid && c->neutral && c->min && c->max) {
+        value = (float)raw - c->neutral;
+        value /= value < 0 ? c->min : c->max;
+        value = SDL_clamp(value * 32767.0f, -32768.0f, 32767.0f);
+    } else {
+        value = (float)raw / 4096.0f * 65535.0f - 32768.0f;
+    }
+    Sint16 mapped = (Sint16)value;
+    return invert ? (Sint16)~mapped : mapped;
+}
+
+static void serviceBluetooth(void) {
+    static BleReport reports[64];
+    static Uint64 sensorTicks;
+    static Uint32 lastImuTimestamp;
+    bool connected;
+    BleCalibration calibration;
+    int count = bleTakeReports(reports, SDL_arraysize(reports), &connected, &calibration);
+
+    if (connected && !bluetoothJoystick) {
+        SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_GYRO, 44.0f}, {SDL_SENSOR_ACCEL, 44.0f}};
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_MISC1 + 1;   // SOUTH .. MISC1 (Capture), in SDL's order
+        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+        desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_MISC1 + 1)) - 1;
+        desc.nsensors = 2;
+        desc.sensors = sensors;
+        desc.name = "Nintendo Switch 2 Pro Controller (Bluetooth)";
+        SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+        bluetoothJoystick = id ? SDL_OpenJoystick(id) : NULL;
+        if (!bluetoothJoystick) SDL_Log("Bluetooth: could not create the virtual gamepad: %s", SDL_GetError());
+        sensorTicks = 0;
+        lastImuTimestamp = 0;
+    } else if (!connected && bluetoothJoystick) {
+        SDL_JoystickID id = SDL_GetJoystickID(bluetoothJoystick);
+        SDL_CloseJoystick(bluetoothJoystick);
+        SDL_DetachVirtualJoystick(id);
+        bluetoothJoystick = NULL;
+    }
+    if (!bluetoothJoystick) return;
+
+    static const struct { Uint32 bit; SDL_GamepadButton button; } buttons[] = {
+        {0x000001, SDL_GAMEPAD_BUTTON_WEST}, {0x000002, SDL_GAMEPAD_BUTTON_NORTH},
+        {0x000004, SDL_GAMEPAD_BUTTON_SOUTH}, {0x000008, SDL_GAMEPAD_BUTTON_EAST},
+        {0x000040, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}, {0x000100, SDL_GAMEPAD_BUTTON_BACK},
+        {0x000200, SDL_GAMEPAD_BUTTON_START}, {0x000400, SDL_GAMEPAD_BUTTON_RIGHT_STICK},
+        {0x000800, SDL_GAMEPAD_BUTTON_LEFT_STICK}, {0x001000, SDL_GAMEPAD_BUTTON_GUIDE},
+        {0x002000, SDL_GAMEPAD_BUTTON_MISC1}, {0x010000, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+        {0x020000, SDL_GAMEPAD_BUTTON_DPAD_UP}, {0x040000, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+        {0x080000, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {0x400000, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},
+    };
+    for (int r = 0; r < count; r++) {
+        const BleReport *report = &reports[r];
+        for (size_t b = 0; b < SDL_arraysize(buttons); b++) {
+            SDL_SetJoystickVirtualButton(bluetoothJoystick, buttons[b].button, (report->buttons & buttons[b].bit) != 0);
+        }
+        SDL_SetJoystickVirtualAxis(bluetoothJoystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, (report->buttons & 0x000080) ? 32767 : -32768);
+        SDL_SetJoystickVirtualAxis(bluetoothJoystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (report->buttons & 0x800000) ? 32767 : -32768);
+        for (int axis = 0; axis < 4; axis++) {
+            SDL_SetJoystickVirtualAxis(bluetoothJoystick, axis, bluetoothAxis(&calibration.axis[axis], calibration.valid, report->stick[axis], axis & 1));
+        }
+        if (!report->imuTimestamp) continue;
+        sensorTicks += lastImuTimestamp ? (Uint32)(report->imuTimestamp - lastImuTimestamp) : 0;
+        lastImuTimestamp = report->imuTimestamp;
+        Uint64 sensorTimestamp = sensorTicks * 1000;
+        const float *bias = calibration.valid ? calibration.gyroBias : (const float[3]){0, 0, 0};
+        float gyro[3] = {
+            report->gyro[0] * BT_GYRO_FULL_SCALE_RADIANS / 32767.0f - bias[0],
+            report->gyro[2] * BT_GYRO_FULL_SCALE_RADIANS / 32767.0f - bias[2],
+            -report->gyro[1] * BT_GYRO_FULL_SCALE_RADIANS / 32767.0f + bias[1],
+        };
+        float accel[3] = {report->accel[0] * BT_ACCEL_SCALE, report->accel[2] * BT_ACCEL_SCALE, -report->accel[1] * BT_ACCEL_SCALE};
+        SDL_SendJoystickVirtualSensorData(bluetoothJoystick, SDL_SENSOR_ACCEL, sensorTimestamp, accel, 3);
+        SDL_SendJoystickVirtualSensorData(bluetoothJoystick, SDL_SENSOR_GYRO, sensorTimestamp, gyro, 3);
+    }
+}
+
 static int openServerSocket(const char *host, int port) {
     int serverSocket = socket(AF_INET, SOCK_DGRAM, 0);
     if (serverSocket < 0) {
@@ -449,7 +542,7 @@ static int openServerSocket(const char *host, int port) {
 }
 
 static void printUsage(const char *program) {
-    printf("Usage: %s [--host 127.0.0.1] [--port 26760] [--no-motion] [--no-gyro-calibration] [--right-stick-gain 1.0] [--positional] [--verbose]\n", program);
+    printf("Usage: %s [--host 127.0.0.1] [--port 26760] [--no-motion] [--no-gyro-calibration] [--right-stick-gain 1.0] [--positional] [--no-bluetooth] [--verbose]\n", program);
 }
 
 int main(int argc, char **argv) {
@@ -460,6 +553,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-motion")) motionEnabled = false;
         else if (!strcmp(argv[i], "--verbose")) verbose = true;
+        else if (!strcmp(argv[i], "--no-bluetooth")) bluetoothEnabled = false;
         else if (!strcmp(argv[i], "--positional")) positionalFaceButtons = true;
         else if (!strcmp(argv[i], "--no-gyro-calibration")) gyroCalibrationEnabled = false;
         else if (!strcmp(argv[i], "--right-stick-gain") && i + 1 < argc) {
@@ -484,6 +578,7 @@ int main(int argc, char **argv) {
     serverSocket = openServerSocket(host, port);
     if (serverSocket < 0) return 1;
     serverId = (Uint32)SDL_rand_bits();
+    if (bluetoothEnabled) bleStart(true);
     SDL_Log("pro-bridge DSU server on %s:%d — waiting for controllers (Ctrl+C to quit)", host, port);
 
     Uint64 lastVerboseLog = 0;
@@ -522,6 +617,8 @@ int main(int argc, char **argv) {
             } while (SDL_PollEvent(&event));
         }
 
+        if (bluetoothEnabled) serviceBluetooth();
+
         Uint8 buffer[256];
         struct sockaddr_in address;
         socklen_t addressLength = sizeof(address);
@@ -542,6 +639,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAXIMUM_SLOTS; i++) {
         if (slots[i].gamepad) SDL_CloseGamepad(slots[i].gamepad);
     }
+    if (bluetoothJoystick) SDL_CloseJoystick(bluetoothJoystick);
     close(serverSocket);
     SDL_Quit();
     return 0;

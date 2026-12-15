@@ -6,8 +6,14 @@ SDL_BRANCH := release-3.4.x
 CFLAGS := -O2 -Wall -Wextra -std=c11 -I$(SDL_PREFIX)/include
 LDFLAGS := -L$(SDL_PREFIX)/lib -Wl,-rpath,$(SDL_PREFIX)/lib -lSDL3 -lz
 
-pro-bridge: src/main.c | $(SDL_PREFIX)/lib/libSDL3.dylib
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+# ble.m: Switch 2 Pro Controller over Bluetooth LE. Info.plist goes into the binary: macOS asks for the
+# Bluetooth permission by its usage description, and kills a process that has none.
+pro-bridge: src/main.c src/ble.m src/ble.h Info.plist | $(SDL_PREFIX)/lib/libSDL3.dylib
+	$(CC) $(CFLAGS) -c -o main.o src/main.c
+	$(CC) -O2 -Wall -Wextra -fobjc-arc -c -o ble.o src/ble.m
+	$(CC) -o $@ main.o ble.o $(LDFLAGS) -framework Foundation -framework CoreBluetooth -Wl,-sectcreate,__TEXT,__info_plist,Info.plist
+	rm -f main.o ble.o
+	codesign -f -s - --identifier com.fullstackgabe.pro-bridge $@
 
 $(SDL_PREFIX)/lib/libSDL3.dylib: patches/sdl-switch2-macos-usb.patch
 	rm -rf third_party/SDL-src

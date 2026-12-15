@@ -4,3 +4,4 @@
 pro-bridge
 .DS_Store
 third_party/
+_CodeSignature/

@@ -20,7 +20,7 @@ O SDL do Homebrew vem sem libusb e por isso sem o driver dos controles de Switch
 
 No macOS só um processo consegue a interface bulk; os outros (Wine, Ryujinx) leem só o HID e pegam a calibração dos analógicos e do giroscópio que o pro-bridge salva em `~/Library/Caches/sdl-switch2-<pid>.cal`. Sem vibração nesses.
 
-Funciona **só no cabo USB**. Por Bluetooth esses controles usam um protocolo BLE próprio que o SDL ainda não suporta.
+**Sem fio (só o Pro Controller de Switch 2):** por Bluetooth esses controles usam um protocolo BLE próprio que o SDL não suporta, então o pro-bridge conecta direto pelo CoreBluetooth (`src/ble.m`, protocolo de [ndeadly/switch2_controller_research](https://github.com/ndeadly/switch2_controller_research)) e entrega os relatórios a um controle virtual do SDL: daí em diante é o mesmo caminho do cabo. Aperte um botão do controle (ou segure o SYNC) e a luz do jogador 1 acende quando ele estiver pronto. Na primeira vez o macOS pede a permissão de Bluetooth para o pro-bridge (o `Info.plist` vai embutido no binário). Sem pareamento: o controle continua pareado com o console. Cerca de 44 relatórios por segundo, com movimento; sem vibração. Só os jogos que leem por DSU usam o controle sem fio (os ports TOTK/BOTW); quem lê o controle direto (Wine, Ryujinx) precisa do cabo. `--no-bluetooth` desliga.
 
 ## Compilar e rodar
 
@@ -30,7 +30,7 @@ make
 ./pro-bridge --verbose  # mostra os valores dos analógicos a cada 0,5 s
 ```
 
-Opções: `--host`, `--port`, `--no-motion`, `--no-gyro-calibration`, `--right-stick-gain <0,5–2,0>`, `--positional`, `--verbose`.
+Opções: `--host`, `--port`, `--no-motion`, `--no-gyro-calibration`, `--right-stick-gain <0,5–2,0>`, `--positional`, `--no-bluetooth`, `--verbose`.
 
 `--right-stick-gain` multiplica o analógico direito (radial, sem distorcer as diagonais, limitado à borda): com `1.25` a câmera chega à velocidade máxima com 80% do curso. O LaunchAgent usa `1.25`.
 
