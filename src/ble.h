@@ -23,7 +23,8 @@ typedef struct {
     bool valid;
 } BleCalibration;
 
-// Starts scanning; any Switch 2 Pro Controller that advertises (press a button, or hold SYNC) is connected.
+// Starts scanning; a Switch 2 Pro Controller put in pairing mode (SYNC held) is connected. A button press wakes it
+// toward the console it is paired with, with an advertisement addressed to that console the Mac never sees.
 void bleStart(bool log);
 // Connection state as of the last call; reports since the last call are copied to out (up to max).
 // Returns the number of reports copied. *connected tells whether a controller is ready.

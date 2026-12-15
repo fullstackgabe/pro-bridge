@@ -15,6 +15,8 @@ static NSString *const kInitialise = @"00c5af5d-1964-4e30-8f51-1956f96bd282";
 static NSString *const kInput = @"ab7de9be-89fe-49ad-828f-118f09df7fd2";      // input report 0x05, common to all
 static NSString *const kCommand = @"649d4ac9-8eb7-4e6c-af44-1ea54fe5f005";    // command requests
 static NSString *const kResponse = @"c765a961-d9d8-4d36-a20a-5315b111836a";   // command responses
+static NSString *const kSetupService = @"00c5af5d-1964-4e30-8f51-1956f96bd280";  // holds kInitialise
+static NSString *const kReportService = @"ab7de9be-89fe-49ad-828f-118f09df7fd0"; // holds the other three
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static BleReport queue[REPORT_QUEUE];
@@ -60,6 +62,28 @@ static bool loadCachedCalibration(BleCalibration *out) {
     return true;
 }
 
+// The last controller and its calibration, so a reconnection needs no scan and no flash reads.
+typedef struct { uint32_t magic; char identifier[40]; BleCalibration calibration; } KnownController;
+#define KNOWN_CONTROLLER_MAGIC 0x45424250 /* "PBBE" */
+
+static NSString *knownControllerPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/pro-bridge-bluetooth.dat"];
+}
+
+static bool loadKnownController(KnownController *out) {
+    NSData *d = [NSData dataWithContentsOfFile:knownControllerPath()];
+    if (d.length != sizeof(*out)) return false;
+    memcpy(out, d.bytes, sizeof(*out));
+    out->identifier[sizeof(out->identifier) - 1] = 0;
+    return out->magic == KNOWN_CONTROLLER_MAGIC;
+}
+
+static void saveKnownController(NSUUID *identifier, const BleCalibration *cal) {
+    KnownController k = {.magic = KNOWN_CONTROLLER_MAGIC, .calibration = *cal};
+    strlcpy(k.identifier, identifier.UUIDString.UTF8String, sizeof(k.identifier));
+    [[NSData dataWithBytes:&k length:sizeof(k)] writeToFile:knownControllerPath() atomically:YES];
+}
+
 typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
 
 @interface Bridge : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
@@ -73,8 +97,13 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
     Pending _pending;
     unsigned _sequence;
     BleCalibration _calibration;
+    bool _calibrationFromCache;
+    bool _connected;
+    uint64_t _started;
     dispatch_queue_t _queue;
 }
+
+static uint64_t milliseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
 
 - (instancetype)init {
     if ((self = [super init])) {
@@ -85,13 +114,21 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
 }
 
 - (void)scan {
-    if (_central.state != CBManagerStatePoweredOn || _peripheral) return;
-    LOG(@"Bluetooth: looking for a Switch 2 Pro Controller (press a button on it)");
+    if (_central.state != CBManagerStatePoweredOn || _connected) return;
     [_central scanForPeripheralsWithServices:nil options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @NO}];
+}
+
+- (void)connect:(CBPeripheral *)peripheral {
+    _peripheral = peripheral;
+    peripheral.delegate = self;
+    _started = milliseconds();
+    [_central connectPeripheral:peripheral options:nil];
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
     if (central.state == CBManagerStateUnauthorized) NSLog(@"Bluetooth: permission denied (System Settings > Privacy > Bluetooth)");
+    if (central.state != CBManagerStatePoweredOn) return;
+    LOG(@"Bluetooth: waiting for a Switch 2 Pro Controller (hold its SYNC button)");
     [self scan];
 }
 
@@ -100,16 +137,19 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
     NSData *data = advertisementData[CBAdvertisementDataManufacturerDataKey];
     const uint8_t *m = data.bytes;
     if (data.length < 9 || u16(m) != NINTENDO_COMPANY_ID || u16(m + 5) != 0x057E || u16(m + 7) != PRO_CONTROLLER_2_PID) return;
-    if (_peripheral) return;
-    LOG(@"Bluetooth: found %@, connecting", peripheral.identifier.UUIDString);
-    _peripheral = peripheral;
-    peripheral.delegate = self;
+    if (_peripheral) return;   // already connecting or connected
     [central stopScan];
-    [central connectPeripheral:peripheral options:nil];
+    LOG(@"Bluetooth: found %@, connecting", peripheral.identifier.UUIDString);
+    [self connect:peripheral];
 }
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
-    [peripheral discoverServices:nil];
+    if (peripheral != _peripheral) return;
+    _connected = true;
+    [central stopScan];
+    LOG(@"Bluetooth: connected (%llu ms)", milliseconds() - _started);
+    _started = milliseconds();
+    [peripheral discoverServices:@[[CBUUID UUIDWithString:kSetupService], [CBUUID UUIDWithString:kReportService]]];
 }
 
 - (void)forget:(NSString *)why {
@@ -118,6 +158,7 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
     ready = false;
     queueCount = 0;
     pthread_mutex_unlock(&lock);
+    _connected = false;
     _peripheral = nil;
     _command = _response = _input = _initialise = nil;
     _commands = nil;
@@ -126,7 +167,7 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
 }
 
 - (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
-    [self forget:[NSString stringWithFormat:@"could not connect (%@)", error.localizedDescription]];
+    if (peripheral == _peripheral) [self forget:[NSString stringWithFormat:@"could not connect (%@)", error.localizedDescription]];
 }
 
 - (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
@@ -134,7 +175,13 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
-    for (CBService *service in peripheral.services) [peripheral discoverCharacteristics:nil forService:service];
+    for (CBService *service in peripheral.services) {
+        bool setup = [service.UUID.UUIDString.lowercaseString isEqualToString:kSetupService];
+        NSArray *uuids = setup ? @[kInitialise] : @[kInput, kCommand, kResponse];
+        NSMutableArray *wanted = [NSMutableArray array];
+        for (NSString *u in uuids) [wanted addObject:[CBUUID UUIDWithString:u]];
+        [peripheral discoverCharacteristics:wanted forService:service];
+    }
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
@@ -146,6 +193,7 @@ typedef struct { uint8_t command, step; uint32_t flashAddress; } Pending;
         else if ([uuid isEqualToString:kInitialise]) _initialise = c;
     }
     if (!_command || !_response || !_input || !_initialise || _commands) return;
+    LOG(@"Bluetooth: services found (%llu ms)", milliseconds() - _started);
     [peripheral setNotifyValue:YES forCharacteristic:_response];
     [peripheral setNotifyValue:YES forCharacteristic:_input];
     uint8_t initialise[] = {0x01, 0x00};
@@ -171,24 +219,29 @@ static NSData *flashRead(uint32_t address) {
     const uint8_t features[] = {0x07, 0, 0, 0}, light[] = {0x01, 0, 0, 0, 0, 0, 0, 0};
     _commands = [NSMutableArray arrayWithArray:@[
         command(0x0C, 0x02, features, 4), command(0x0C, 0x04, features, 4), command(0x09, 0x07, light, 8),
-        flashRead(0x13040), flashRead(0x13080), flashRead(0x130C0), flashRead(0x1FC040), flashRead(0x1FC080),
     ]];
     memset(&_calibration, 0, sizeof(_calibration));
+    KnownController known;
+    _calibrationFromCache = loadKnownController(&known) && known.calibration.valid &&
+                            [@(known.identifier) isEqualToString:peripheral.identifier.UUIDString];
+    if (_calibrationFromCache) _calibration = known.calibration;
+    else [_commands addObjectsFromArray:@[flashRead(0x13040), flashRead(0x13080), flashRead(0x130C0), flashRead(0x1FC040), flashRead(0x1FC080)]];
     [self next];
 }
 
 - (void)next {
     if (!_peripheral) return;
     if (!_commands.count) {
-        bool fromFlash = _calibration.valid;
-        if (!fromFlash) loadCachedCalibration(&_calibration);
+        bool fromFlash = _calibration.valid && !_calibrationFromCache;
+        if (fromFlash) saveKnownController(_peripheral.identifier, &_calibration);
+        else if (!_calibration.valid) loadCachedCalibration(&_calibration);
         pthread_mutex_lock(&lock);
         calibration = _calibration;
         queueCount = 0;
         ready = true;
         pthread_mutex_unlock(&lock);
-        NSLog(@"Bluetooth: Switch 2 Pro Controller ready (stick calibration %@)",
-              fromFlash ? @"from the controller" : _calibration.valid ? @"from the USB cache" : @"missing");
+        NSLog(@"Bluetooth: Switch 2 Pro Controller ready in %llu ms (stick calibration %@)", milliseconds() - _started,
+              _calibrationFromCache ? @"saved" : fromFlash ? @"from the controller" : _calibration.valid ? @"from the USB cache" : @"missing");
         return;
     }
     NSData *d = _commands.firstObject;
