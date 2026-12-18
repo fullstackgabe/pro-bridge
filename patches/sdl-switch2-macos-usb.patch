@@ -45,7 +45,7 @@ index b771613..c535ab5 100644
          if (!joystick->attached) {
              continue;
 diff --git a/src/joystick/hidapi/SDL_hidapi_switch2.c b/src/joystick/hidapi/SDL_hidapi_switch2.c
-index 987f82c..48497d7 100644
+index 987f82c..f83fc0c 100644
 --- a/src/joystick/hidapi/SDL_hidapi_switch2.c
 +++ b/src/joystick/hidapi/SDL_hidapi_switch2.c
 @@ -94,6 +94,9 @@ typedef struct
@@ -218,7 +218,90 @@ index 987f82c..48497d7 100644
          res = SendBulkData(ctx, init_sequence[i], init_sequence[i][5] + 8);
          if (res < 0) {
              return SDL_SetError("Couldn't send initialization data: %d\n", res);
-@@ -1311,6 +1426,15 @@ static void HIDAPI_DriverSwitch2_FreeDevice(SDL_HIDAPI_Device *device)
+@@ -943,6 +1058,57 @@ static void HandleMiniControllerStateR(Uint64 timestamp, SDL_Joystick *joystick,
+     );
+ }
+ 
++static float AxisToUnit(const Switch2_AxisCalibration *calib, float value)
++{
++    if (calib && calib->neutral && calib->min && calib->max) {
++        value -= calib->neutral;
++        return value / (value < 0 ? calib->min : calib->max);
++    }
++    return (value - 2048.0f) / 2048.0f;
++}
++
++/* Right stick gain for the Pro Controller, read once from
++   ~/Library/Application Support/pro-bridge/right-stick-gain (e.g. "1.5"), clamped to 0.5..2.0. The stick is
++   scaled radially (diagonals keep their direction) and clamped to the edge, like pro-bridge does for DSU.
++   pro-bridge itself (hint SDL_PRO_BRIDGE=0) applies its own gain, so it is skipped there. */
++static float RightStickGain(void)
++{
++    static float gain = 0.0f;
++    if (gain == 0.0f) {
++        gain = 1.0f;
++        const char *home = SDL_getenv("HOME");
++        if (home && SDL_GetHintBoolean("SDL_PRO_BRIDGE", true)) {
++            char path[1024];
++            SDL_snprintf(path, sizeof(path), "%s/Library/Application Support/pro-bridge/right-stick-gain", home);
++            char *text = (char *)SDL_LoadFile(path, NULL);
++            if (text) {
++                float value = (float)SDL_atof(text);
++                if (value > 0.0f) {
++                    gain = SDL_clamp(value, 0.5f, 2.0f);
++                }
++                SDL_free(text);
++            }
++        }
++    }
++    return gain;
++}
++
++static void MapRightStickWithGain(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, float raw_x, float raw_y)
++{
++    const float gain = RightStickGain();
++    float x = AxisToUnit(&ctx->right_stick.x, raw_x) * gain;
++    float y = AxisToUnit(&ctx->right_stick.y, raw_y) * gain;
++    const float length = SDL_sqrtf(x * x + y * y);
++    if (gain != 1.0f && length > 1.0f) {
++        x /= length;
++        y /= length;
++    }
++    Sint16 mapped_x = (Sint16)SDL_clamp(x * SDL_MAX_SINT16, SDL_MIN_SINT16, SDL_MAX_SINT16);
++    Sint16 mapped_y = (Sint16)SDL_clamp(y * SDL_MAX_SINT16, SDL_MIN_SINT16, SDL_MAX_SINT16);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTX, mapped_x);
++    SDL_SendJoystickAxis(timestamp, joystick, SDL_GAMEPAD_AXIS_RIGHTY, (Sint16)~mapped_y);
++}
++
+ static void HandleSwitchProState(Uint64 timestamp, SDL_Joystick *joystick, SDL_DriverSwitch2_Context *ctx, Uint8 *data, int size)
+ {
+     Sint16 axis;
+@@ -1012,21 +1178,12 @@ static void HandleSwitchProState(Uint64 timestamp, SDL_Joystick *joystick, SDL_D
+         (float) ((data[12] >> 4) | (data[13] << 4)),
+         true
+     );
+-    MapJoystickAxis(
++    MapRightStickWithGain(
+         timestamp,
+         joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTX,
+-        &ctx->right_stick.x,
++        ctx,
+         (float) (data[14] | ((data[15] & 0x0F) << 8)),
+-        false
+-    );
+-    MapJoystickAxis(
+-        timestamp,
+-        joystick,
+-        SDL_GAMEPAD_AXIS_RIGHTY,
+-        &ctx->right_stick.y,
+-        (float)((data[15] >> 4) | (data[16] << 4)),
+-        true
++        (float)((data[15] >> 4) | (data[16] << 4))
+     );
+ }
+ 
+@@ -1311,6 +1468,15 @@ static void HIDAPI_DriverSwitch2_FreeDevice(SDL_HIDAPI_Device *device)
              ctx->libusb->release_interface(ctx->device_handle, ctx->interface_number);
              ctx->interface_claimed = false;
          }
