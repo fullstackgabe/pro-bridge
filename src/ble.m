@@ -123,6 +123,14 @@ static uint64_t milliseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
     peripheral.delegate = self;
     _started = milliseconds();
     [_central connectPeripheral:peripheral options:nil];
+    // CoreBluetooth never gives up on a pending connection: if the controller leaves SYNC mode first,
+    // cancel it and scan again, or the bridge would wait forever.
+    unsigned sequence = ++_sequence;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), _queue, ^{
+        if (sequence != self->_sequence || self->_connected || self->_peripheral != peripheral) return;
+        [self forget:@"connection timed out, hold SYNC again"];
+        [self->_central cancelPeripheralConnection:peripheral];
+    });
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
