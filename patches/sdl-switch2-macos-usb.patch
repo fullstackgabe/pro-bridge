@@ -321,7 +321,7 @@ diff --git a/src/joystick/virtual/SDL_virtualjoystick.c b/src/joystick/virtual/S
 index 2655dbd..6a0fbe5 100644
 --- a/src/joystick/virtual/SDL_virtualjoystick.c
 +++ b/src/joystick/virtual/SDL_virtualjoystick.c
-@@ -987,4 +987,201 @@ SDL_JoystickDriver SDL_VIRTUAL_JoystickDriver = {
+@@ -987,4 +987,202 @@ SDL_JoystickDriver SDL_VIRTUAL_JoystickDriver = {
      VIRTUAL_JoystickGetGamepadMapping
  };
  
@@ -434,12 +434,13 @@ index 2655dbd..6a0fbe5 100644
 +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_RIGHT_STICK, (b1 & 0x04) != 0);
 +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_LEFT_STICK, (b1 & 0x02) != 0);
 +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_BACK, (b1 & 0x01) != 0);
-+    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_NORTH, (b2 & 0x80) != 0);
++    // Under sdl2-compat (Wine) X and Y are swapped too (asked for Resident Evil 2).
++    SDL_SetJoystickVirtualButtonInner(joystick, pro_bridge_swap_ab ? SDL_GAMEPAD_BUTTON_WEST : SDL_GAMEPAD_BUTTON_NORTH, (b2 & 0x80) != 0);
 +    SDL_SetJoystickVirtualButtonInner(joystick, pro_bridge_swap_ab ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST, (b2 & 0x40) != 0);
 +    // Under sdl2-compat (Wine) A and B go by label, as Wine reads the wired controller (checked in Resident
-+    // Evil 2: A interacts, X opens the inventory); X and Y keep their position.
++    // Evil 2: A interacts, X opens the inventory).
 +    SDL_SetJoystickVirtualButtonInner(joystick, pro_bridge_swap_ab ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH, (b2 & 0x20) != 0);
-+    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_WEST, (b2 & 0x10) != 0);
++    SDL_SetJoystickVirtualButtonInner(joystick, pro_bridge_swap_ab ? SDL_GAMEPAD_BUTTON_NORTH : SDL_GAMEPAD_BUTTON_WEST, (b2 & 0x10) != 0);
 +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, (b2 & 0x08) != 0);
 +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (b2 & 0x04) != 0);
 +    SDL_SetJoystickVirtualButtonInner(joystick, SDL_GAMEPAD_BUTTON_GUIDE, payload[22] != 0);
